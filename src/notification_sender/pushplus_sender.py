@@ -6,6 +6,7 @@ PushPlus 发送提醒服务
 1. 通过 PushPlus API 发送 PushPlus 消息
 """
 import logging
+import re
 import time
 from typing import Any, Optional
 from datetime import datetime
@@ -16,6 +17,11 @@ from src.formatters import chunk_content_by_max_bytes, strip_hidden_markdown_met
 
 
 logger = logging.getLogger(__name__)
+
+# 1 分钟内请求过于频繁（可短暂等待后重试）；区别于 900 账号被封、888 积分不足等不可重试错误
+_THROTTLE_RE = re.compile(r"频率|过快|频繁|请求过于")
+_THROTTLE_MAX_RETRIES = 2
+_THROTTLE_RETRY_SECONDS = 30
 
 
 class PushplusSender:
@@ -132,24 +138,44 @@ class PushplusSender:
         if self._pushplus_topic:
             payload["topic"] = self._pushplus_topic
 
-        try:
-            response = requests.post(api_url, json=payload, timeout=timeout_seconds or 10)
+        for attempt in range(_THROTTLE_MAX_RETRIES + 1):
+            try:
+                response = requests.post(api_url, json=payload, timeout=timeout_seconds or 10)
 
-            if response.status_code == 200:
-                result = response.json()
-                if isinstance(result, dict) and result.get('code') == 200:
-                    logger.info("PushPlus message sent successfully")
-                    return True
+                if response.status_code == 200:
+                    result = response.json()
+                    if isinstance(result, dict) and result.get('code') == 200:
+                        logger.info("PushPlus message sent successfully")
+                        return True
 
-                error_msg = result.get('msg', 'unknown error') if isinstance(result, dict) else 'invalid JSON response'
-                logger.error(f"PushPlus returned error: {error_msg}")
+                    error_msg = result.get('msg', 'unknown error') if isinstance(result, dict) else 'invalid JSON response'
+                    error_data = result.get('data') if isinstance(result, dict) else None
+                    throttle_text = f"{error_msg} {error_data or ''}"
+                    is_throttled = (
+                        isinstance(result, dict)
+                        and result.get('code') == 999
+                        and _THROTTLE_RE.search(throttle_text)
+                    )
+
+                    if is_throttled and attempt < _THROTTLE_MAX_RETRIES:
+                        wait_seconds = _THROTTLE_RETRY_SECONDS * (attempt + 1)
+                        logger.warning(
+                            "PushPlus throttled (%s); waiting %ss before retry %s/%s (data=%s)",
+                            error_msg, wait_seconds, attempt + 1, _THROTTLE_MAX_RETRIES, error_data,
+                        )
+                        time.sleep(wait_seconds)
+                        continue
+
+                    logger.error("PushPlus returned error: %s | data=%s", error_msg, error_data)
+                    return False
+
+                logger.error(f"PushPlus request failed: HTTP {response.status_code}")
+                return False
+            except Exception as e:
+                logger.error("Failed to send PushPlus message: %s", e)
                 return False
 
-            logger.error(f"PushPlus request failed: HTTP {response.status_code}")
-            return False
-        except Exception as e:
-            logger.error("Failed to send PushPlus message: %s", e)
-            return False
+        return False
 
     def _send_pushplus_chunked(
         self,
